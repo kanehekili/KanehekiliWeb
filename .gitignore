@@ -7,3 +7,6 @@
 
 # Editor/OS cruft
 .DS_Store
+/.claude/
+/resources/
+/.project
