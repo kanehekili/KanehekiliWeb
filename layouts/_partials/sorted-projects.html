@@ -1,0 +1,6 @@
+{{- /* Single source of truth for project tile order. Used by both the
+       homepage grid (layouts/index.html) and the prev/next links on each
+       project page (layouts/_partials/post_nav_links.html). Change the
+       sort here ONLY — both places pick it up automatically. */}}
+{{- $pages := sort (where site.RegularPages "Type" "in" site.Params.mainSections) "Params.stars" "desc" }}
+{{- return $pages }}

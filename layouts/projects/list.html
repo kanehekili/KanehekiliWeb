@@ -1,0 +1,17 @@
+{{- define "main" }}
+
+<header class="page-header">
+  {{- partial "breadcrumbs.html" . }}
+  <h1>{{ .Title }}</h1>
+  {{- if .Description }}
+  <div class="post-description">{{ .Description | markdownify }}</div>
+  {{- end }}
+</header>
+
+{{- $pages := sort .RegularPages "Params.stars" "desc" }}
+
+{{- range $pages }}
+{{- partial "project-card.html" . }}
+{{- end }}
+
+{{- end }}{{/* end main */}}

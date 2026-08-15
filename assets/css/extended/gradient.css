@@ -1,0 +1,214 @@
+/* Kanehekili gradient-black skin — purple -> pink/magenta on near-black */
+
+:root {
+    --grad-a: #a24bff;
+    --grad-b: #ff4bd8;
+    --gradient: linear-gradient(90deg, var(--grad-a), var(--grad-b));
+    /* defaults (= current dark look, unchanged); light theme overrides these below */
+    --card-fade-end: rgba(10, 8, 14, 0.95);
+    --link-color: #7ec8ff;
+    --body-wash: rgba(162, 75, 255, 0.28);
+    --card-wash: rgba(162, 75, 255, 0.24);
+}
+
+:root[data-theme="light"] {
+    /* fade the purple wash out to transparent instead of the dark theme's
+       near-black end-color, which looked muddy against a light page */
+    --card-fade-end: rgba(255, 255, 255, 0);
+    /* the dark theme's light blue has too little contrast on a white page */
+    --link-color: #0b5ed7;
+    /* the dark theme's purple wash reads too weak/pale on a white page —
+       darker + more opaque so it's actually visible */
+    --body-wash: rgba(123, 44, 191, 0.32);
+    --card-wash: rgba(123, 44, 191, 0.38);
+}
+
+:root[data-theme="dark"] {
+    --theme: rgb(10, 8, 14);
+    --entry: rgb(22, 18, 28);
+    --primary: rgb(235, 230, 240);
+    --secondary: rgb(180, 170, 195);
+    --tertiary: rgb(50, 40, 60);
+    --content: rgb(215, 208, 222);
+    --code-block-bg: rgb(38, 32, 50);
+    --code-bg: rgb(50, 41, 65);
+    --border: rgb(60, 45, 75);
+}
+
+/* top accent bar so the gradient is unmissable on every page */
+body::before {
+    content: "";
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 4px;
+    background: var(--gradient);
+    z-index: 100;
+}
+
+body {
+    background: radial-gradient(ellipse 120% 50% at 50% 0%, var(--body-wash), transparent 65%),
+                var(--theme);
+}
+
+::selection {
+    background: var(--grad-a);
+    color: #fff;
+}
+
+a {
+    background-image: var(--gradient);
+    background-repeat: no-repeat;
+    background-position: 0 100%;
+    background-size: 0% 2px;
+    transition: background-size 0.2s ease;
+}
+
+.post-content a,
+.entry-content a,
+footer a:hover,
+.entry-header a:hover {
+    background-size: 100% 2px;
+}
+
+/* body/content links (project text, home intro, tech articles): plain
+   light-blue text, no underline — overrides both the theme's real
+   underline and the gradient bar set above */
+.post-content a:not(.anchor),
+.entry-content a:not(.anchor) {
+    color: var(--link-color);
+    text-decoration: none;
+    background-image: none;
+}
+
+.logo a,
+.list-title,
+.page-title,
+.post-title,
+.entry-header h2 a,
+article h2 a,
+.home-info .entry-header h1 {
+    color: var(--grad-a);
+}
+
+button,
+.top-link,
+.theme-toggle {
+    border-color: var(--grad-a) !important;
+}
+
+.top-link {
+    background: linear-gradient(135deg, var(--grad-a), var(--grad-b)) !important;
+}
+
+.post-entry,
+.first-entry,
+.home-info {
+    background: linear-gradient(180deg, var(--card-wash) 0%, var(--card-fade-end) 100%), var(--entry);
+    border: 1px solid var(--border);
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.post-entry:hover,
+.first-entry:hover {
+    border-color: var(--grad-b);
+    box-shadow: 0 0 24px rgba(162, 75, 255, 0.25);
+}
+
+pre,
+code {
+    border-left: 2px solid var(--grad-a);
+    /* without this, the border only paints on the first line-fragment of
+       wrapped inline code, not on lines the browser wraps onto */
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+}
+
+/* force the horizontal scrollbar on overflowing code blocks to always be
+   visible, instead of the browser's default hover/scroll-only overlay */
+.md-content pre code {
+    scrollbar-width: auto;
+    scrollbar-color: #a0a0a0 var(--code-block-bg);
+}
+
+.md-content pre code::-webkit-scrollbar {
+    height: 14px;
+}
+
+.md-content pre code::-webkit-scrollbar-track {
+    background: var(--code-block-bg);
+}
+
+.md-content pre code::-webkit-scrollbar-thumb {
+    background: #a0a0a0;
+    border-radius: 4px;
+}
+
+.md-content pre code::-webkit-scrollbar-thumb:hover {
+    background: #c2c2c2;
+}
+
+.md-content pre code::-webkit-scrollbar-thumb:active {
+    background: #737373;
+}
+
+.header {
+    border-bottom: 1px solid var(--border);
+}
+
+.social-icons svg {
+    transition: filter 0.2s ease, transform 0.2s ease;
+}
+
+/* center the hero card so image/title/text/icons all align on the same axis */
+.home-info {
+    text-align: center;
+}
+
+.home-info .entry-content img {
+    margin-left: auto;
+    margin-right: auto;
+}
+
+.home-info .social-icons {
+    justify-content: center;
+}
+
+/* fat clickable repo-link icon on project cards */
+.project-card {
+    position: relative;
+}
+
+.project-repo-link {
+    position: relative;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 56px;
+    height: 56px;
+    margin: 0.75rem 0 0.5rem;
+    border-radius: 50%;
+    background: var(--gradient);
+    color: #fff;
+    box-shadow: 0 2px 12px rgba(162, 75, 255, 0.35);
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.project-repo-link img {
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    object-fit: cover;
+}
+
+.project-repo-link:hover {
+    transform: scale(1.08);
+    box-shadow: 0 4px 20px rgba(255, 75, 216, 0.45);
+}
+
+.social-icons a:hover svg {
+    filter: drop-shadow(0 0 6px var(--grad-b));
+    transform: translateY(-2px);
+}

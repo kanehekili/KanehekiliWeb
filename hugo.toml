@@ -1,0 +1,88 @@
+baseURL = 'https://kanehekili.de/'
+languageCode = 'en-us'
+title = 'Kanehekili'
+theme = 'PaperMod'
+
+enableRobotsTXT = true
+buildDrafts = false
+buildFuture = false
+buildExpired = false
+
+[pagination]
+  pagerSize = 24
+
+[params]
+  env = 'production'
+  description = "Kanehekili — open-source projects and technical notes"
+  author = "Kanehekili"
+  defaultTheme = 'dark'
+  disableThemeToggle = false
+  ShowReadingTime = true
+  ShowShareButtons = false
+  ShowPostNavLinks = true
+  ShowBreadCrumbs = true
+  ShowCodeCopyButtons = true
+  ShowWordCount = false
+  ShowRssButtonInSectionTermList = true
+  UseHugoToc = true
+  disableSpecial1stPost = false
+  displayFullLangName = true
+  hidemeta = false
+  mainSections = ["projects"]
+
+  [params.label]
+    text = "Kanehekili"
+    icon = "images/logo.png"
+    iconHeight = 34
+
+  [params.homeInfoParams]
+    Title = "Kanehekili"
+    Content = """
+<img src="/images/kanehekili.png" alt="Kanehekili" style="width:120px;height:120px;border-radius:50%;display:block;margin:0 auto 1rem;">
+
+Open-source projects and technical notes. Browse the projects below, or head to the [Tech Page](/tech/) for write-ups.
+"""
+
+  [[params.socialIcons]]
+    name = "github"
+    url = "https://github.com/kanehekili"
+
+  [[params.socialIcons]]
+    name = "rss"
+    url = "index.xml"
+
+[markup]
+  [markup.goldmark.renderer]
+    unsafe = true
+  [markup.highlight]
+    noClasses = false
+    codeFences = true
+    guessSyntax = true
+    style = 'monokai'
+
+[[menu.main]]
+  identifier = 'projects'
+  name = 'Projects'
+  url = '/projects/'
+  weight = 10
+
+[[menu.main]]
+  identifier = 'tech'
+  name = 'Tech Page'
+  url = '/tech/'
+  weight = 20
+
+[[menu.main]]
+  identifier = 'search'
+  name = 'Search'
+  url = '/search/'
+  weight = 30
+
+[[menu.main]]
+  identifier = 'about'
+  name = 'About'
+  url = '/about/'
+  weight = 40
+
+[outputs]
+  home = ["HTML", "RSS", "JSON"]
