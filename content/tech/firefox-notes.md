@@ -1,6 +1,6 @@
 ---
 title: "Firefox Notes"
-date: 2026-08-14
+date: 2026-08-15
 params:
   gnote_id: "d1bb0a1b-321d-4bbe-98ed-45bf5795f3d2"
 ---

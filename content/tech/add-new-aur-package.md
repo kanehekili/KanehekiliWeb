@@ -1,6 +1,6 @@
 ---
 title: "Add new AUR package"
-date: 2026-06-21
+date: 2026-08-15
 params:
   gnote_id: "1837f23c-3d7c-432e-801b-2113b2acec71"
 ---
@@ -17,9 +17,9 @@ params:
   2. Upload your-repo${version}.tar to GitHub Releases (tag must match  
   the version, e.g. 1.3.0)  
   3. Copy the generated files into the AUR clone:  
-  cp dist/AUR/PKGBUILD dist/AUR/.SRCINFO [~/home/user/your-aurgit-folder](~/home/user/your-aurgit-folder)  
+  cp dist/AUR/PKGBUILD dist/AUR/.SRCINFO <span class="localpath">~/home/user/your-aurgit-folder</span>  
   4. Commit and push:  
-  cd [~/home/user/your-aurgit-folder](~/home/user/your-aurgit-folder)  
+  cd <span class="localpath">~/home/user/your-aurgit-folder</span>  
   git add PKGBUILD .SRCINFO  
   git commit -m "Update to ${version}"  
   git push  or

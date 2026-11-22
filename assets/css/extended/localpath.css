@@ -1,0 +1,14 @@
+/* Local filesystem paths that Gnote turned into links.
+   publish-tech emits them as <span class="localpath">, never as anchors:
+   they are marked as paths but deliberately not clickable. */
+
+:root                     { --localpath-color: #3fb950; }
+:root[data-theme="light"] { --localpath-color: #1a7f37; }
+:root[data-theme="dark"]  { --localpath-color: #3fb950; }
+
+.entry-content .localpath,
+.md-content .localpath {
+    color: var(--localpath-color);
+    border-bottom: 1px dotted currentColor;
+    cursor: text;
+}

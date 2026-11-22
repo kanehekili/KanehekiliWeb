@@ -12,7 +12,7 @@ params:
   1. Create an account at [https://pypi.org](https://pypi.org)  
   2. Create an API token under Account Settings → API tokens  
   3. Install twine: pip install twine  
-  4. Save your token in [~/.pypirc](~/.pypirc):
+  4. Save your token in <span class="localpath">~/.pypirc</span>:
 
 ```
   [pypi]

@@ -1,6 +1,6 @@
 ---
 title: "Systemd"
-date: 2024-06-20
+date: 2026-08-15
 params:
   gnote_id: "a1b73348-595b-45de-9c61-c0743d0d4bd4"
 ---
@@ -34,7 +34,7 @@ ExecStartPre=/bin/sleep 30
 ```
 
 <span style="font-size:1.3em">Build a timer that runs a script</span>  
-[/etc/systemd/system/foo.timer](/etc/systemd/system/foo.timer)
+<span class="localpath">/etc/systemd/system/foo.timer</span>
 
 ```
 [Unit]
@@ -48,7 +48,7 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-[/etc/systemd/system/foo.service](/etc/systemd/system/foo.service)
+<span class="localpath">/etc/systemd/system/foo.service</span>
 
 ```
 [Unit]

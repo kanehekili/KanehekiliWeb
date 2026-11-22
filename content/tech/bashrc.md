@@ -1,15 +1,15 @@
 ---
 title: "bashrc"
-date: 2023-09-13
+date: 2026-08-15
 params:
   gnote_id: "e85dcf99-5144-40d3-8b4e-4a7b1ac62bf2"
 ---
 
 Raspi and others  
-add to [/etc/profile](/etc/profile)  
+add to <span class="localpath">/etc/profile</span>  
 export LOC=NameOfLocation
 
-add to [/etc/bash.bashrc](/etc/bash.bashrc):  
+add to <span class="localpath">/etc/bash.bashrc</span>:  
 #--------- cut here ----------------
 
 ```
@@ -116,7 +116,7 @@ ex ()
 
 <span style="font-size:1.3em">Notes --- do not copy:</span>
 
-Works with alarm  and root with [/etc/profile](/etc/profile) containing "export LOC=xxxx"  
+Works with alarm  and root with <span class="localpath">/etc/profile</span> containing "export LOC=xxxx"  
 ROOT WILL NOT READ ETC/ENVIRONMENT why ever -not even after reboot
 
 Smiley: (leading $ and will not work with LOC)  
