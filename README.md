@@ -110,19 +110,42 @@ rsync -avz --delete public/ mycloud:/var/www/kanehekili.de/
 
 ## Publishing Tech Page articles from Gnote
 
-Tech Page articles (`content/tech/*.md`) are written as normal [Gnote](https://wiki.gnome.org/Apps/Gnote) notes and published with the `publish-tech` command:
+The articles themselves are **not in this repository**. They are [Gnote](https://wiki.gnome.org/Apps/Gnote) notes on the author's machine; `content/tech/` is generated output and is git-ignored, so what you get here is the mechanism, not the content.
+
+The pipeline is one source and two converters, and neither converter does the other's job:
+
+| | |
+|---|---|
+| Gnote | holds the notes and is the editor |
+| `tools/gnote-put` | converts a Markdown file into a Gnote note, and back out again with `--dump` |
+| `tools/publish-tech` | converts every note filed in the notebook `techpages` into `content/tech/*.md`, then builds and deploys the site |
 
 ```bash
-publish-tech             # convert + build + deploy
+publish-tech             # convert + hugo --minify + rsync deploy
 publish-tech --dry-run   # convert only, skip build/deploy — inspect content/tech/ before publishing
 ```
 
-- Tag a note with the Gnote notebook `techpages` to publish it; remove it from that notebook (or delete the note) and re-run to unpublish.
-- The script itself lives outside this repo, at `~/bin/publish-tech` (so it's on `PATH` and usable from any directory) — **not** under `tools/` in this project.
-- It reads which project/deploy target to use from a config file at `~/.config/publish-tech.ini` (or `$XDG_CONFIG_HOME/publish-tech.ini`):
-  ```ini
-  [publish-tech]
-  project_dir = /home/matze/JWSP/python/KanehekiliWeb
-  deploy_target = mycloud:/var/www/kanehekili.de/
-  ```
-  This keeps the script itself generic (no hardcoded paths/hosts) — see `publish-tech --help` for all config keys and CLI overrides.
+### Reproducing this setup
+
+1. Install Hugo (extended) and Gnote.
+2. Put both scripts on your `PATH`. They are versioned here and linked from `~/bin`, so there is only ever one copy of each to maintain:
+   ```bash
+   ln -sfn "$PWD/tools/publish-tech" ~/bin/publish-tech
+   ln -sfn "$PWD/tools/gnote-put"    ~/bin/gnote-put
+   ```
+3. Create `~/.config/publish-tech.ini` (or `$XDG_CONFIG_HOME/publish-tech.ini`) pointing at your own project and server — the script hardcodes no paths or hosts:
+   ```ini
+   [publish-tech]
+   project_dir = /path/to/KanehekiliWeb
+   deploy_target = user@host:/var/www/example.com/
+   ```
+4. Write an article. Either type it in Gnote and file it in a notebook named `techpages`, or write a Markdown file and convert it:
+   ```bash
+   gnote-put article.md                        # create, filed in techpages
+   gnote-put article.md --update               # overwrite an existing note
+   gnote-put --title "Some Note" --dump a.md   # recover a note's source to edit
+   ```
+   Removing a note from that notebook, or deleting it, unpublishes the article on the next run.
+5. Run `publish-tech`. See `--help` on either script for its options, and their docstrings for the small Markdown subset a note may use.
+
+One mechanic worth knowing before editing notes from a script: `gnote-put` writes by replacing the note file on disk, and stops a resident Gnote first — closing Gnote's window does not quit it, and a running Gnote flushes its own in-memory copy over any file write. Gnote is left stopped afterwards; reopen it when you want it.

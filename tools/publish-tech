@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""
+Publish Gnote notes tagged with a given notebook as Hugo Tech Page articles,
+then build and deploy the site.
+
+Reads its settings (which Hugo project, which rsync target) from a config
+file rather than any hardcoded path, so the script itself stays portable —
+e.g. runnable from ~/bin regardless of which project it targets.
+
+Usage:
+    publish-tech                  # convert + hugo --minify + rsync deploy
+    publish-tech --dry-run        # convert only, write content/tech/*.md, skip deploy
+    publish-tech --notebook other # use a different Gnote notebook name
+
+Config file (default: $XDG_CONFIG_HOME/publish-tech.ini, else
+~/.config/publish-tech.ini; override with --config):
+
+    [publish-tech]
+    project_dir = /path/to/your/hugo/site
+    deploy_target = myhost:/var/www/example.com/
+    # optional, shown with their defaults:
+    # notebook = techpages
+    # gnote_dir = ~/.local/share/gnote
+
+Selection is opt-in only: a note is published if and only if it carries the
+Gnote tag "system:notebook:<notebook>". Move a note into that notebook in
+Gnote to publish it; move it out (or delete it) and re-run to unpublish — the
+matching content/tech/*.md file is removed again, tracked via a hidden
+params.gnote_id front-matter field (the note's UUID).
+
+Everything in that notebook becomes world-readable, so notes must be
+self-contained: no private paths, no pointers to local-only files. The
+generated Markdown is scanned for both and nothing is built or deployed if a
+note trips it; --force overrides.
+
+Notes are written with gnote-put, the converter in the other direction. Gnote
+is the one source: this script never edits a note, gnote-put never reads the
+site.
+
+The site is Hugo + PaperMod. Styling goes only in assets/css/extended/, which
+PaperMod bundles automatically (localpath.css lives there);
+markup.goldmark.renderer.unsafe=true is what permits the raw spans emitted
+here; content/tech/*.md is generated - never edit it by hand; deploy uses
+rsync --delete, so the remote mirrors public/ exactly.
+"""
+import argparse
+import configparser
+import os
+import re
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
+
+UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
+
+# Gnote auto-links anything path- or URL-shaped, so notes end up with <link:url>
+# around local filesystem paths too. Web URLs stay real links; local paths must
+# not become links on the site - they are marked instead (see .localpath in
+# assets/css/extended/localpath.css). Anchored, so http://host/~user/... and
+# ssh://user@host/... remain links.
+LOCAL_URL_RE = re.compile(r"^(?:file://|~|/)")
+
+# Scanned over the generated Markdown, because the notebook is public.
+#
+# Only the *real* home directory counts as a leak. A generic /home/user/... is a
+# placeholder, published as a harmless localpath span - matching every /home/
+# would reject perfectly good notes. The link pattern skips /tech/, this
+# script's own cross-page link target.
+PATH_CHARS = r"""[^\s<>"')]*"""  # stop before markup, quotes and the closing )
+HOME = Path.home()
+LEAK_RES = [
+    (re.compile("(?:" + re.escape(str(HOME)) + "|~" + re.escape(HOME.name) + ")"
+                + PATH_CHARS), "real home path"),
+    (re.compile(r"\]\((?!/tech/)[~/]" + PATH_CHARS), "link to a local file"),
+]
+
+# Lowercased note title -> published slug, for every note that this run will
+# publish. Filled in by main() before any rendering, so render() can turn a
+# Gnote internal link into a real cross-page link when (and only when) its
+# target note is published too. Titles of private notes never land here, so
+# links to them stay plain text and cannot leak.
+PUBLISHED_SLUGS: dict[str, str] = {}
+
+
+def local(tag: str) -> str:
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def find_local(elem: ET.Element, name: str):
+    for child in elem:
+        if local(child.tag) == name:
+            return child
+    return None
+
+
+def escape_text(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def flatten_text(elem: ET.Element) -> str:
+    parts = [elem.text or ""]
+    for child in elem:
+        parts.append(flatten_text(child))
+        parts.append(child.tail or "")
+    return "".join(parts)
+
+
+def render_list(list_elem: ET.Element) -> str:
+    lines = []
+    for item in list_elem:
+        if local(item.tag) != "list-item":
+            continue
+        content = render(item).strip()
+        content = re.sub(r"\n+", " ", content)
+        lines.append(f"- {content}")
+    return "\n" + "\n".join(lines) + "\n"
+
+
+def is_block(s: str) -> bool:
+    return s.strip().startswith("```")
+
+
+INLINE_WRAPPERS = {
+    "bold": ("**", "**"),
+    "italic": ("*", "*"),
+    "strikethrough": ("~~", "~~"),
+    "underline": ("<u>", "</u>"),
+    "highlight": ("<mark>", "</mark>"),
+}
+
+
+def monospace_root(elem: ET.Element):
+    """If `elem` is purely a wrapper (bold, size, ...) around exactly one
+    monospace run with no other content, return that <monospace> element;
+    otherwise None. Gnote splits one continuous monospace run into several
+    sibling wrapper elements wherever a link is embedded in it, even though
+    there's no actual break in the text — this lets render() see through
+    that and treat the run as one block again."""
+    cur = elem
+    while local(cur.tag) != "monospace":
+        if (cur.text or "").strip():
+            return None
+        kids = list(cur)
+        if len(kids) != 1 or (kids[0].tail or "").strip():
+            return None
+        cur = kids[0]
+    return cur
+
+
+INLINE_CODE_MAX = 60  # longer single-line commands wrap raggedly as inline code; fence them instead
+
+
+def format_code(code: str) -> str:
+    if "\n" in code.strip("\n") or len(code) > INLINE_CODE_MAX:
+        return f"\n```\n{code.strip(chr(10))}\n```\n"
+    fence = "`"
+    while fence in code:
+        fence += "`"
+    return f"{fence}{code}{fence}"
+
+
+def render(elem: ET.Element) -> str:
+    entries = []  # each: {"piece": str, "tail": str, "code": raw text or None}
+    prev_text = escape_text(elem.text or "")  # text directly before the current child
+    for child in elem:
+        tag = local(child.tag)
+        code = None
+        if tag == "monospace":
+            code = flatten_text(child)
+        elif tag in INLINE_WRAPPERS or tag in ("small", "large", "huge"):
+            mono = monospace_root(child)
+            if mono is not None:
+                code = flatten_text(mono)
+
+        if code is not None:
+            standalone = format_code(code)
+            if tag == "monospace" or is_block(standalone):
+                # a fenced code block can't sit inside inline emphasis markers
+                piece = standalone
+            elif tag in INLINE_WRAPPERS:
+                start, end = INLINE_WRAPPERS[tag]
+                piece = f"{start}{standalone}{end}"
+            else:
+                scale = {"small": "0.85em", "large": "1.3em", "huge": "1.6em"}[tag]
+                piece = f'<span style="font-size:{scale}">{standalone}</span>'
+        elif tag == "url":
+            text = escape_text(flatten_text(child).strip())
+            if not text:
+                piece = ""
+            elif LOCAL_URL_RE.match(text):
+                piece = f'<span class="localpath">{text}</span>'
+            else:
+                # a URL already inside a link destination stays bare, or the link nests
+                piece = text if prev_text.endswith("](") else f"[{text}]({text})"
+        elif tag in ("internal", "broken"):
+            # Gnote wraps the link text in markup sometimes (e.g. a monospace
+            # run), so match on the flattened text, case-insensitively — notes
+            # link "systemd" while the note is titled "Systemd".
+            text = flatten_text(child)
+            slug = PUBLISHED_SLUGS.get(text.strip().lower()) if tag == "internal" else None
+            if slug:
+                piece = f"[{escape_text(text)}](/tech/{slug}/)"
+            else:
+                # target isn't published (private note, or a "broken" marker for
+                # a note that no longer exists) — keep the visible text, drop
+                # the link, so nothing points at an unpublished page.
+                piece = escape_text(text)
+        elif tag in INLINE_WRAPPERS:
+            start, end = INLINE_WRAPPERS[tag]
+            piece = f"{start}{render(child)}{end}"
+        elif tag in ("small", "large", "huge"):
+            scale = {"small": "0.85em", "large": "1.3em", "huge": "1.6em"}[tag]
+            piece = f'<span style="font-size:{scale}">{render(child)}</span>'
+        elif tag == "list":
+            piece = render_list(child)
+        else:
+            piece = render(child)
+
+        entries.append({"piece": piece, "tail": escape_text(child.tail or ""), "code": code})
+        prev_text = entries[-1]["tail"]
+
+    out = [escape_text(elem.text or "")]
+    i, n = 0, len(entries)
+    while i < n:
+        e = entries[i]
+        if e["code"] is not None:
+            j = i
+            combined = e["code"]
+            while (
+                j + 1 < n
+                and entries[j]["tail"].strip() == ""
+                and entries[j + 1]["code"] is not None
+            ):
+                j += 1
+                combined += entries[j]["code"]
+            if j > i:
+                # 2+ adjacent monospace runs (Gnote's link-split artifact) — merge into one block
+                out.append(format_code(combined))
+                out.append(entries[j]["tail"])
+            else:
+                out.append(e["piece"])
+                out.append(e["tail"])
+            i = j + 1
+        else:
+            out.append(e["piece"])
+            out.append(e["tail"])
+            i += 1
+    return "".join(out)
+
+
+def normalize_paragraphs(md: str) -> str:
+    """Turn Gnote's literal line breaks into Markdown hard breaks, leaving
+    fenced code blocks and list lines alone."""
+    segments = re.split(r"(```.*?```)", md, flags=re.S)
+    out = []
+    for i, seg in enumerate(segments):
+        if i % 2 == 1:  # inside a fenced code block, leave untouched
+            out.append(seg)
+            continue
+        lines = seg.split("\n")
+        result_lines = []
+        for j, line in enumerate(lines):
+            stripped = line.rstrip()
+            nxt = lines[j + 1] if j + 1 < len(lines) else None
+            if (
+                nxt is not None
+                and stripped
+                and nxt.strip()
+                and not stripped.lstrip().startswith("- ")
+                and not nxt.lstrip().startswith("- ")
+            ):
+                result_lines.append(stripped + "  ")
+            else:
+                result_lines.append(stripped)
+        seg = "\n".join(result_lines)
+        seg = re.sub(r"\n{3,}", "\n\n", seg)
+        out.append(seg)
+    return "".join(out)
+
+
+def parse_gnote_date(raw: str) -> datetime:
+    raw = raw.replace(",", ".").replace("Z", "+00:00")
+    return datetime.fromisoformat(raw)
+
+
+def slugify(title: str) -> str:
+    s = title.strip().lower()
+    s = re.sub(r"[^a-z0-9]+", "-", s)
+    return s.strip("-") or "untitled"
+
+
+def yaml_quote(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def build_frontmatter(title, date_raw, tags, uuid) -> str:
+    date_str = "1970-01-01"
+    if date_raw:
+        try:
+            date_str = parse_gnote_date(date_raw).date().isoformat()
+        except ValueError:
+            pass
+    lines = ["---", f"title: {yaml_quote(title)}", f"date: {date_str}"]
+    if tags:
+        lines.append("tags: [" + ", ".join(yaml_quote(t) for t in tags) + "]")
+    lines.append("params:")
+    lines.append(f"  gnote_id: {yaml_quote(uuid)}")
+    lines.append("---")
+    return "\n".join(lines)
+
+
+def load_note(path: Path):
+    root = ET.parse(path).getroot()
+    title_el = find_local(root, "title")
+    text_el = find_local(root, "text")
+    # Gnote's note list shows <last-change-date>, so mirror that: an edited note
+    # gets a fresh date instead of keeping its creation date forever.
+    change_el = find_local(root, "last-change-date")
+    tags_el = find_local(root, "tags")
+
+    title = (title_el.text or "").strip() if title_el is not None else "Untitled"
+    note_content = find_local(text_el, "note-content") if text_el is not None else None
+    change_date = change_el.text if change_el is not None else None
+
+    tags, notebooks = [], []
+    if tags_el is not None:
+        for t in tags_el:
+            if local(t.tag) != "tag":
+                continue
+            val = (t.text or "").strip()
+            m = re.match(r"(?i)^system:notebook:(.+)$", val)
+            if m:
+                notebooks.append(m.group(1))
+            elif val:
+                tags.append(val)
+    return title, note_content, change_date, tags, notebooks
+
+
+def existing_gnote_files(tech_dir: Path):
+    mapping = {}
+    for f in tech_dir.glob("*.md"):
+        text = f.read_text(encoding="utf-8")
+        m = re.search(r'gnote_id:\s*"([0-9a-fA-F-]{36})"', text)
+        if m:
+            mapping[m.group(1)] = f
+    return mapping
+
+
+def run(cmd, cwd):
+    print(f"$ {' '.join(cmd)}")
+    result = subprocess.run(cmd, cwd=cwd)
+    if result.returncode != 0:
+        print(f"FAILED: {' '.join(cmd)} (exit {result.returncode})", file=sys.stderr)
+        sys.exit(result.returncode)
+
+
+def default_config_path() -> Path:
+    # Config file lives at ~/.config/publish-tech.ini (see [publish-tech]
+    # section: project_dir, deploy_target) — not in this script or its repo.
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(base) if base else Path.home() / ".config") / "publish-tech.ini"
+
+
+def load_config(path: Path) -> dict:
+    if not path.exists():
+        print(f"No config file found at {path}", file=sys.stderr)
+        print(file=sys.stderr)
+        print("Create one, e.g.:", file=sys.stderr)
+        print(file=sys.stderr)
+        print("  [publish-tech]", file=sys.stderr)
+        print("  project_dir = /path/to/your/hugo/site", file=sys.stderr)
+        print("  deploy_target = myhost:/var/www/example.com/", file=sys.stderr)
+        sys.exit(1)
+    cp = configparser.ConfigParser()
+    cp.read(path)
+    if "publish-tech" not in cp:
+        print(f"{path} has no [publish-tech] section.", file=sys.stderr)
+        sys.exit(1)
+    return dict(cp["publish-tech"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", type=Path, default=default_config_path(), help="config file path")
+    parser.add_argument("--notebook", default=None, help="Gnote notebook name to publish (default from config, else techpages)")
+    parser.add_argument("--gnote-dir", type=Path, default=None)
+    parser.add_argument("--project-dir", type=Path, default=None)
+    parser.add_argument("--deploy-target", default=None, help="rsync destination, e.g. host:/var/www/example.com/")
+    parser.add_argument("--dry-run", action="store_true", help="write content/tech/*.md but skip hugo build + rsync deploy")
+    parser.add_argument("--force", action="store_true", help="publish even if a note names a private path")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+
+    notebook = args.notebook or cfg.get("notebook", "techpages")
+    gnote_dir = (args.gnote_dir or Path(cfg.get("gnote_dir", "~/.local/share/gnote"))).expanduser()
+
+    project_dir_raw = args.project_dir or cfg.get("project_dir")
+    if not project_dir_raw:
+        print("project_dir must be set via --project-dir or in the config file.", file=sys.stderr)
+        sys.exit(1)
+    project_dir = Path(project_dir_raw).expanduser()
+
+    deploy_target = args.deploy_target or cfg.get("deploy_target")
+    if not args.dry_run and not deploy_target:
+        print("deploy_target must be set via --deploy-target or in the config file (or pass --dry-run).", file=sys.stderr)
+        sys.exit(1)
+
+    tech_dir = project_dir / "content" / "tech"
+    tech_dir.mkdir(parents=True, exist_ok=True)
+
+    existing = existing_gnote_files(tech_dir)
+    written = {}
+    leaks = []
+
+    note_paths = sorted(gnote_dir.glob("*.note"))
+
+    # First pass: establish which notes this run publishes, before anything is
+    # rendered. Internal links can only be resolved once the full set is known.
+    selected = []
+    for note_path in note_paths:
+        uuid = note_path.stem
+        if not UUID_RE.match(uuid):
+            continue
+        try:
+            title, note_content, change_date, tags, notebooks = load_note(note_path)
+        except ET.ParseError as e:
+            print(f"skipping {note_path.name}: XML parse error ({e})", file=sys.stderr)
+            continue
+
+        if not any(nb.lower() == notebook.lower() for nb in notebooks):
+            continue
+
+        if title.lower() == f"{notebook} notebook template".lower():
+            # Gnote auto-creates this boilerplate note for every new notebook
+            continue
+
+        selected.append((uuid, title, note_content, change_date, tags, notebooks))
+        PUBLISHED_SLUGS[title.strip().lower()] = slugify(title)
+
+    # Second pass: render and write.
+    for uuid, title, note_content, change_date, tags, notebooks in selected:
+        extra_tags = [nb for nb in notebooks if nb.lower() != notebook.lower()]
+        all_tags = tags + extra_tags
+
+        body = render(note_content).strip() if note_content is not None else ""
+        # Gnote stores the title as the literal first line of the note body.
+        first_line, _, rest = body.partition("\n")
+        if first_line.strip() == title.strip():
+            body = rest.lstrip("\n")
+        body = normalize_paragraphs(body)
+
+        slug = slugify(title)
+        out_path = tech_dir / f"{slug}.md"
+
+        old = existing.get(uuid)
+        if old is not None and old != out_path and old.exists():
+            old.unlink()
+            print(f"renamed: removed old {old.name}")
+
+        frontmatter = build_frontmatter(title, change_date, all_tags, uuid)
+        text = frontmatter + "\n\n" + body + "\n"
+        written[uuid] = out_path
+
+        for pattern, what in LEAK_RES:
+            for hit in dict.fromkeys(pattern.findall(text)):
+                leaks.append(f'  "{title}": {what} {hit}')
+
+        # Leave byte-identical files untouched, so their mtime keeps pointing
+        # at the last real edit instead of the last run of this script.
+        if out_path.exists() and out_path.read_text(encoding="utf-8") == text:
+            print(f"unchanged: content/tech/{out_path.name}")
+            continue
+
+        out_path.write_text(text, encoding="utf-8")
+        print(f'wrote content/tech/{out_path.name}  <-  "{title}"')
+
+    if not written:
+        print(f'no notes found tagged "system:notebook:{notebook}" — nothing to publish.')
+
+    for uuid, path in existing.items():
+        if uuid not in written:
+            path.unlink()
+            print(f"removed content/tech/{path.name} (note no longer in '{notebook}' notebook)")
+
+    if leaks:
+        print(file=sys.stderr)
+        print("Private paths in notes bound for the public site:", file=sys.stderr)
+        for line in leaks:
+            print(line, file=sys.stderr)
+        if not args.force:
+            print("\nFix the notes, or re-run with --force.", file=sys.stderr)
+            sys.exit(1)
+
+    if args.dry_run:
+        print("Dry run — skipped hugo build and deploy.")
+        return
+
+    if subprocess.run(["pgrep", "-f", "hugo server"], stdout=subprocess.DEVNULL).returncode == 0:
+        print("Error: a 'hugo server' process is currently running.", file=sys.stderr)
+        print("Stop it first (Ctrl+C, or: pkill -f 'hugo server'), then re-run this script.", file=sys.stderr)
+        print("Deploying while it runs risks pushing a dev build with localhost URLs.", file=sys.stderr)
+        sys.exit(1)
+
+    public_dir = project_dir / "public"
+    if public_dir.exists():
+        shutil.rmtree(public_dir)
+    run(["hugo", "--minify"], cwd=project_dir)
+    run(["rsync", "-avz", "--delete", "public/", deploy_target], cwd=project_dir)
+    print(f"Deployed to {deploy_target}")
+
+
+if __name__ == "__main__":
+    main()

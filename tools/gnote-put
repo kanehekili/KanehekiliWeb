@@ -1,0 +1,538 @@
+#!/usr/bin/env python3
+"""Create or edit a Gnote note from a plain Markdown-ish source file.
+
+One source, two converters: Gnote holds the notes and is the editor, this
+script converts text into a Gnote note, publish-tech converts Gnote notes into
+Hugo pages. Nothing here reads or writes anything else, and in particular this
+script never publishes - editing a note and publishing the site are separate
+steps on separate requests.
+
+    gnote-put note.md                     # create, file it in "techpages"
+    gnote-put note.md --update            # overwrite an existing note
+    gnote-put note.md --dry-run           # print the note XML, touch nothing
+    gnote-put note.md --notebook private  # a different notebook
+    gnote-put note.md --no-notebook       # unfiled note
+    gnote-put note.md --title "Other"     # title not taken from the file
+
+    gnote-put --title "Some Note" --dump draft.md    # recover a note's source
+    nano draft.md                                    # ...edit it...
+    gnote-put draft.md --update                      # ...and put it back
+
+Source format - deliberately tiny, and exactly the subset publish-tech can
+render back:
+
+    # Title              note title (also written as the first body line,
+                         which is what publish-tech expects)
+    ## Heading           -> <size:large>, the only heading Gnote offers
+    ```                  fenced block -> <monospace>, taken verbatim
+    - item               consecutive lines -> <list>/<list-item>
+    `code`               inline -> <monospace>
+    **bold**             inline -> <bold>
+    https://...          bare URL -> <link:url>, a real Gnote link
+    anything else        paragraph text
+
+Everything else is literal and gets XML-escaped, so a body may freely contain
+&, <, >, backslashes, { and }.
+
+How a note is written, and why it is this blunt: Gnote is edited by replacing
+its .note file, found by scanning the notes directory - no D-Bus. A running
+Gnote keeps every note in memory and flushes its own copy to disk on its
+schedule; a file write underneath it gets silently clobbered (an edit was lost
+that way). So before writing, a resident Gnote is stopped - SIGTERM, which
+lets it flush, then SIGKILL if it ignores that. Closing the Gnote window does
+NOT quit Gnote; it stays resident, which is the whole reason this is needed.
+Gnote is not restarted afterwards: reopen it when you want, it reads the file.
+
+Pitfalls folded into the code, each one established by testing:
+
+  1. A resident Gnote clobbers file writes (above). stop_gnote() handles it.
+  2. Gnote merges sibling <list-item> elements into a single bullet unless each
+     item's text ends with a newline - how Gnote serializes lists. See
+     flush_bullets().
+  3. Note bodies contain { and } (nginx blocks, systemd units), so body text
+     must never pass through str.format or an f-string. Nothing here does.
+  4. publish-tech merges two <monospace> runs separated only by whitespace into
+     one block, concatenated without a separator - so convert() refuses to emit
+     that. Usual cause is not two fences in a row but a fenced block followed by
+     a prose line starting with `inline code`.
+  5. Gnote splits a <monospace> run - and a <size:large> heading - into several
+     siblings wherever its auto-linker inserted a link. dump() rejoins them, or
+     a recovered fence would come apart and a heading would sprout a second "##".
+  6. Gnote's auto-linker runs only in its editor. A note written to disk shows
+     a bare URL as plain text, and publish-tech makes a link only from
+     <link:url> - so convert() writes that markup itself. See linkify().
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+
+GNOTE_DIR = Path.home() / ".local/share/gnote"
+GNOTE_BIN = "gnote"
+
+NOTE_CONTENT_OPEN = (
+    '<note-content xmlns:link="http://beatniksoftware.com/tomboy/link"'
+    ' xmlns:size="http://beatniksoftware.com/tomboy/size"'
+    ' xmlns="http://beatniksoftware.com/tomboy" version="0.1">'
+)
+
+TITLE_RE = re.compile(r"<title>(.*?)</title>", re.S)
+CONTENT_RE = re.compile(r"(<note-content[^>]*>)(.*?)(</note-content>)", re.S)
+CHANGE_RE = re.compile(r"(<last-change-date>)[^<]*(</last-change-date>)")
+
+
+# --------------------------------------------------------------------------- #
+# Markdown-ish -> Tomboy XML
+# --------------------------------------------------------------------------- #
+
+def esc(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def unesc(text):
+    for entity, char in (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'),
+                         ("&apos;", "'"), ("&amp;", "&")):
+        text = text.replace(entity, char)
+    return text
+
+
+def inline(text):
+    """Escape, then apply the three inline markups. Order matters: escaping
+    first is safe because none of ` * _ is an XML metacharacter."""
+    out = esc(text)
+    out = re.sub(r"`([^`]+)`", r"<monospace>\1</monospace>", out)
+    out = re.sub(r"\*\*([^*]+)\*\*", r"<bold>\1</bold>", out)
+    out = re.sub(r"__([^_]+)__", r"<underline>\1</underline>", out)
+    # Link bare URLs, never inside an inline-code run.
+    parts = re.split(r"(<monospace>.*?</monospace>)", out)
+    return "".join(p if p.startswith("<monospace>") else linkify(p) for p in parts)
+
+
+# Gnote's auto-linker only runs inside its editor, so a note written straight to
+# disk keeps a bare URL as plain text and publish-tech renders it as text too.
+URL_RE = re.compile(r"(?:https?|ssh)://[^\s<>]+")
+
+
+def linkify(text):
+    """Wrap bare web URLs in <link:url>, the markup Gnote's own linker writes."""
+    def wrap(match):
+        url = match.group(0).rstrip(".,;:!?)")
+        tail = match.group(0)[len(url):]
+        return "<link:url>" + url + "</link:url>" + tail
+    return URL_RE.sub(wrap, text)
+
+
+def convert(text, title=None):
+    """Return (title, body_xml). body_xml does not include the title line."""
+    lines = text.splitlines()
+    i = 0
+
+    if title is None:
+        while i < len(lines) and not lines[i].strip():
+            i += 1
+        if i >= len(lines) or not lines[i].startswith("# "):
+            sys.exit("No title found: pass --title, or start the file with '# Title'.")
+        title = lines[i][2:].strip()
+        i += 1
+
+    body, bullets = [], []
+
+    def flush_bullets():
+        """Each item's text must end in a newline except the last one - that is
+        how Gnote serializes a list, and without it Gnote's parser folds all
+        items into a single bullet (pitfall 2)."""
+        if bullets:
+            items = "".join(
+                '<list-item dir="ltr">' + b + ("" if n == len(bullets) - 1 else "\n")
+                + "</list-item>"
+                for n, b in enumerate(bullets)
+            )
+            body.append("<list>" + items + "</list>")
+            bullets.clear()
+
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("```"):
+            j = i + 1
+            block = []
+            while j < len(lines) and not lines[j].startswith("```"):
+                block.append(lines[j])
+                j += 1
+            if j >= len(lines):
+                sys.exit("Unclosed ``` fence starting at line " + str(i + 1) + ".")
+            flush_bullets()
+            body.append("<monospace>" + esc("\n".join(block)) + "</monospace>")
+            i = j + 1
+            continue
+        if line.startswith("## "):
+            flush_bullets()
+            body.append("<size:large>" + inline(line[3:].strip()) + "</size:large>")
+        elif line.startswith("- "):
+            bullets.append(inline(line[2:].strip()))
+        else:
+            flush_bullets()
+            body.append(inline(line))
+        i += 1
+    flush_bullets()
+
+    xml = "\n".join(body)
+
+    stray = re.search(r"</monospace>\s*<monospace>", xml)
+    if stray:
+        line_no = xml[: stray.start()].count("\n") + 3  # + title line + blank line
+        sys.exit(
+            "Two code runs with nothing but whitespace between them (around "
+            "line " + str(line_no) + " of the note).\n"
+            "publish-tech would merge them into one block, concatenated without\n"
+            "a separator. Usual cause: a fenced block followed by a prose line\n"
+            "that *starts* with `inline code` - reword it so a word comes first.\n"
+            "Two fences in a row: put prose between them, or join them into one."
+        )
+    return title, xml
+
+
+# --------------------------------------------------------------------------- #
+# Tomboy XML -> Markdown-ish, i.e. convert() backwards
+# --------------------------------------------------------------------------- #
+
+INLINE_MAX = 60  # same threshold publish-tech uses, so --dump cannot change
+                 # whether a command renders inline or as a block on the site
+HEADING_MARK = "\x00"  # internal marker, removed before anything is written
+
+
+def local(tag):
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def flat(elem):
+    parts = [elem.text or ""]
+    for child in elem:
+        parts.append(flat(child))
+        parts.append(child.tail or "")
+    return "".join(parts)
+
+
+def inline_md(elem):
+    """An element's children as inline source text. Gnote's auto-links
+    (link:url, link:internal, link:broken) are unwrapped to their text - they
+    are unwrapped so the source round-trips: convert() writes link:url for a
+    bare URL, and dumping it back to the bare URL is the exact inverse."""
+    parts = [elem.text or ""]
+    for child in elem:
+        tag = local(child.tag)
+        if tag == "monospace":
+            parts.append("`" + flat(child) + "`")
+        elif tag == "bold":
+            parts.append("**" + inline_md(child) + "**")
+        elif tag == "underline":
+            parts.append("__" + inline_md(child) + "__")
+        else:
+            parts.append(inline_md(child))
+        parts.append(child.tail or "")
+    return "".join(parts)
+
+
+def code_md(code):
+    code = code.strip("\n")
+    if "\n" in code or "`" in code or len(code) > INLINE_MAX:
+        return "\n```\n" + code + "\n```\n"
+    return "`" + code + "`"
+
+
+def dump(note_xml):
+    """The note's body as Markdown-ish source, title line first, which is
+    where convert() expects it."""
+    root = ET.fromstring(note_xml)
+
+    entries = []
+    for child in root:
+        tag = local(child.tag)
+        code = flat(child) if tag == "monospace" else None
+        if code is not None:
+            piece = ""
+        elif tag == "large":
+            # Gnote splits a heading into several <size:large> runs wherever it
+            # inserted a link, so the "## " cannot be attached here - it would
+            # appear twice and glue words together. Mark the run instead and
+            # let the line-wise pass below prefix each heading line once.
+            piece = HEADING_MARK + inline_md(child)
+        elif tag == "list":
+            piece = "\n".join(
+                "- " + re.sub(r"\s+", " ", inline_md(item)).strip()
+                for item in child if local(item.tag) == "list-item")
+        elif tag == "bold":
+            piece = "**" + inline_md(child) + "**"
+        elif tag == "underline":
+            piece = "__" + inline_md(child) + "__"
+        else:
+            piece = inline_md(child)
+        entries.append({"piece": piece, "code": code, "tail": child.tail or ""})
+
+    out = [root.text or ""]
+    i, n = 0, len(entries)
+    while i < n:
+        entry = entries[i]
+        if entry["code"] is None:
+            out.append(entry["piece"])
+            out.append(entry["tail"])
+            i += 1
+            continue
+        # Gnote splits one monospace run into siblings wherever it inserted a
+        # link; rejoin them, or the fence would come apart (pitfall 5).
+        j, combined = i, entry["code"]
+        while (j + 1 < n and entries[j]["tail"].strip() == ""
+               and entries[j + 1]["code"] is not None):
+            j += 1
+            combined += entries[j]["code"]
+        out.append(code_md(combined))
+        out.append(entries[j]["tail"])
+        i = j + 1
+
+    lines = []
+    for line in "".join(out).split("\n"):
+        if HEADING_MARK in line:
+            line = "## " + line.replace(HEADING_MARK, "").strip()
+        lines.append(line)
+    body = "\n".join(lines)
+
+    # Blank-line hygiene, so that dump -> update -> dump is a fixed point
+    # rather than growing the note by a blank line on every cycle: the note
+    # keeps one blank line after the title, and a fenced block already brings
+    # its own surrounding newlines.
+    parts = re.split(r"(```.*?```)", body, flags=re.S)
+    body = "".join(p if i % 2 else re.sub(r"\n{3,}", "\n\n", p)
+                   for i, p in enumerate(parts))
+
+    first, _, rest = body.partition("\n")
+    return "# " + first.strip() + "\n\n" + rest.lstrip("\n").rstrip("\n") + "\n"
+
+
+def visible_words(xml):
+    """The words a reader sees: markup dropped and entities decoded. Both
+    decodings matter - Gnote rewrites the markup of what it is given (auto-
+    links, namespace order) and also re-escapes quotes to &quot; on save, but
+    never the text itself, so this is what two versions compare equal on."""
+    return unesc(re.sub(r"<[^>]+>", "", xml)).split()
+
+
+# --------------------------------------------------------------------------- #
+# Stop a resident Gnote so it cannot clobber the write
+# --------------------------------------------------------------------------- #
+
+def gnote_pids():
+    r = subprocess.run(["pgrep", "-x", GNOTE_BIN], capture_output=True, text=True)
+    return r.stdout.split()
+
+
+def stop_gnote():
+    """Kill any running Gnote before touching a .note file. A resident Gnote
+    holds every note in memory and flushes its copy to disk on its own
+    schedule, silently overwriting a file we wrote - and closing the Gnote
+    window does not quit it, it stays resident. SIGTERM first so Gnote flushes
+    and saves cleanly (it autosaves per note anyway), SIGKILL only if it will
+    not go. Gnote is left stopped; reopen it when you like."""
+    if not gnote_pids():
+        return
+    print("stopping resident Gnote so it cannot overwrite the note ...")
+    subprocess.run(["pkill", "-TERM", "-x", GNOTE_BIN])
+    for _ in range(20):          # up to ~10s for a clean exit
+        time.sleep(0.5)
+        if not gnote_pids():
+            return
+    subprocess.run(["pkill", "-KILL", "-x", GNOTE_BIN])
+    for _ in range(10):          # up to ~5s for the hard kill to take
+        time.sleep(0.5)
+        if not gnote_pids():
+            return
+    sys.exit("could not stop Gnote; refusing to write, the change would be clobbered.")
+
+
+# --------------------------------------------------------------------------- #
+# The notes on disk
+# --------------------------------------------------------------------------- #
+
+def find_note_file(title):
+    """The .note file whose <title> matches, or None. Scanning the files is
+    what lets --update and --dump work with no Gnote running at all."""
+    wanted = title.strip()
+    for path in sorted(GNOTE_DIR.glob("*.note")):
+        try:
+            head = path.read_text(encoding="utf-8")[:4096]
+        except OSError:
+            continue
+        found = TITLE_RE.search(head)
+        if found and unesc(found.group(1)).strip() == wanted:
+            return path
+    return None
+
+
+def note_body(path):
+    """The <note-content> element of a stored note, as dump() wants it."""
+    found = CONTENT_RE.search(path.read_text(encoding="utf-8"))
+    if not found:
+        sys.exit("No <note-content> in " + path.name + ".")
+    return found.group(1) + found.group(2) + found.group(3)
+
+
+def ensure_tag(doc, tag):
+    if "<tag>" + tag + "</tag>" in doc:
+        return doc
+    if "<tags>" in doc:
+        return doc.replace("<tags>", "<tags><tag>" + tag + "</tag>", 1)
+    return doc.replace("</note>", "<tags><tag>" + tag + "</tag></tags></note>", 1)
+
+
+def now_stamp():
+    """A timestamp in the form Gnote itself writes: UTC with a trailing Z and
+    a comma before the fraction. An offset form such as +01:00 is read by
+    Gnote as if it were already UTC, so the note shows up dated into the
+    future by the size of the local offset."""
+    stamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    return stamp.replace("+00:00", "Z").replace(".", ",")
+
+
+def write_note_file(path, title, body_xml, notebook):
+    """Replace the note's content in its own file, atomically. Gnote must be
+    stopped first (stop_gnote) or it will flush its stale copy over this."""
+    doc = path.read_text(encoding="utf-8")
+    inner = title + "\n\n" + body_xml
+
+    doc, hits = CONTENT_RE.subn(
+        lambda m: m.group(1) + inner + m.group(3), doc, count=1)
+    if hits != 1:
+        sys.exit("No <note-content> to replace in " + path.name + ".")
+
+    doc = TITLE_RE.sub("<title>" + esc(title) + "</title>", doc, count=1)
+    doc = CHANGE_RE.sub(r"\g<1>" + now_stamp() + r"\g<2>", doc, count=1)
+    if notebook:
+        doc = ensure_tag(doc, "system:notebook:" + notebook)
+
+    ET.fromstring(doc)  # never leave a note file that Gnote cannot parse
+
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(doc, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def new_note_file(title):
+    """Mint a new note as a fresh .note file - a UUID and a minimal document,
+    written by us. Gnote is never asked to create it."""
+    stamp = now_stamp()
+    path = GNOTE_DIR / (str(uuid.uuid4()) + ".note")
+    doc = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<note version="0.3" xmlns:link="http://beatniksoftware.com/tomboy/link"'
+        ' xmlns:size="http://beatniksoftware.com/tomboy/size"'
+        ' xmlns="http://beatniksoftware.com/tomboy">'
+        "<title>" + esc(title) + "</title>"
+        '<text xml:space="preserve">' + NOTE_CONTENT_OPEN + esc(title) + "</note-content></text>"
+        "<last-change-date>" + stamp + "</last-change-date>"
+        "<last-metadata-change-date>" + stamp + "</last-metadata-change-date>"
+        "<create-date>" + stamp + "</create-date>"
+        "<cursor-position>0</cursor-position><width>450</width><height>360</height>"
+        "<open-on-startup>False</open-on-startup></note>\n"
+    )
+    ET.fromstring(doc)
+    path.write_text(doc, encoding="utf-8")
+    return path
+
+
+# --------------------------------------------------------------------------- #
+
+def put(title, body_xml, notebook, update):
+    # Resolve against the files as they are, before stopping Gnote, so a note
+    # Gnote is holding with unsaved edits is flushed by the SIGTERM first.
+    existed = find_note_file(title) is not None
+    if existed and not update:
+        sys.exit('A note titled "' + title + '" already exists. '
+                 "Pass --update to overwrite it.")
+
+    stop_gnote()
+
+    path = find_note_file(title) if existed else None
+    if path is not None:
+        print("updating " + path.name)
+    else:
+        path = new_note_file(title)
+        print("created " + path.name)
+
+    write_note_file(path, title, body_xml, notebook)
+
+    # Confirm the new text is on disk - the write is pure file I/O with Gnote
+    # down, so this is a cheap belt-and-braces check, not a race.
+    if visible_words(note_body(path)) != visible_words(NOTE_CONTENT_OPEN + title
+                                                       + "\n\n" + body_xml):
+        sys.exit("post-write check failed: " + path.name + " does not hold the new text.")
+
+    print("title:    " + title)
+    print("notebook: " + (notebook or "(none)"))
+    print("written to " + str(path))
+
+
+def dump_note(title, out_path):
+    """Recover a note's source. Refuses rather than hand back a lossy draft:
+    a dump that does not convert back to the same visible text would silently
+    reformat the note on the next --update."""
+    path = find_note_file(title)
+    if not path:
+        sys.exit('No note titled "' + title + '".')
+    note_xml = note_body(path)
+    md = dump(note_xml)
+
+    round_title, round_body = convert(md)
+    round_xml = NOTE_CONTENT_OPEN + round_title + "\n\n" + round_body + "</note-content>"
+    if visible_words(round_xml) != visible_words(note_xml):
+        sys.exit("--dump is lossy for this note: converting the result back "
+                 "does not reproduce its text. Not writing a draft.")
+
+    if str(out_path) == "-":
+        sys.stdout.write(md)
+    else:
+        out_path.write_text(md, encoding="utf-8")
+        print("wrote " + str(out_path) + "  <-  \"" + title + "\"")
+        print("edit it, then: gnote-put " + str(out_path) + " --update")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("source", nargs="?", type=Path, help="Markdown-ish source file")
+    parser.add_argument("--title", help="note title (default: the file's '# Title' line)")
+    parser.add_argument("--notebook", default="techpages", help="notebook to file it in")
+    parser.add_argument("--no-notebook", action="store_true", help="leave the note unfiled")
+    parser.add_argument("--update", action="store_true", help="overwrite an existing note")
+    parser.add_argument("--dry-run", action="store_true", help="print the XML, touch nothing")
+    parser.add_argument("--dump", type=Path, metavar="FILE",
+                        help="write an existing note's source to FILE ('-' for stdout) "
+                             "instead of writing a note; needs --title")
+    args = parser.parse_args()
+
+    if args.dump is not None:
+        if not args.title:
+            parser.error("--dump needs --title")
+        dump_note(args.title, args.dump)
+        return
+    if args.source is None:
+        parser.error("give a source file, or --dump with --title")
+
+    notebook = None if args.no_notebook else args.notebook
+    title, body_xml = convert(args.source.read_text(encoding="utf-8"), args.title)
+
+    if args.dry_run:
+        print("title:    " + title)
+        print("notebook: " + (notebook or "(none)"))
+        print()
+        print(NOTE_CONTENT_OPEN + title + "\n\n" + body_xml + "</note-content>")
+        return
+
+    put(title, body_xml, notebook, args.update)
+
+
+if __name__ == "__main__":
+    main()

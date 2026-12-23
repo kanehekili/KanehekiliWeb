@@ -45,6 +45,6 @@ To block Ubuntu's own (empty) deb add these lines as well:
     Pin-Priority: -1
 ```
 
-This all has been explained [here]([https://fostips.com/ubuntu-21-10-two-firefox-remove-snap/](https://fostips.com/ubuntu-21-10-two-firefox-remove-snap/)) in detail
+This all has been explained [here](https://fostips.com/ubuntu-21-10-two-firefox-remove-snap/) in detail
 
 I removed snap altogether, because I want to have the freedom to decide about the look &amp; feel of my desktop - uniformly ;-)
